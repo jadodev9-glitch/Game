@@ -1,0 +1,6 @@
+{
+  "name": "50-Floor Breach",
+  "description": "A 3D first-person tactical shooter set inside a 50-story commercial skyscraper with squad AI, floor-by-floor combat, and rooftop extraction.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

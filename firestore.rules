@@ -1,0 +1,172 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isNumber(v) {
+      return v is int || v is float;
+    }
+
+    function isValidTimestamp(v) {
+      return v is timestamp && v <= request.time;
+    }
+
+    function isValidAmmoEntry(entry) {
+      return entry is map
+        && entry.keys().hasOnly(['mag', 'res'])
+        && entry.keys().hasAll(['mag', 'res'])
+        && entry.mag is int && entry.mag >= 0 && entry.mag <= 200
+        && entry.res is int && entry.res >= 0 && entry.res <= 1000;
+    }
+
+    function isValidGameSave(data) {
+      return data.keys().hasOnly([
+          'floor', 'x', 'y', 'z', 'yaw', 'hp',
+          'inBuilding', 'missionActive', 'curWeaponIndex',
+          'grenades', 'smokes', 'ammo',
+          'elapsedSec', 'kills', 'headshots', 'shots', 'hits',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'floor', 'x', 'y', 'z', 'yaw', 'hp',
+          'inBuilding', 'missionActive', 'curWeaponIndex',
+          'grenades', 'smokes', 'ammo',
+          'elapsedSec', 'kills', 'headshots', 'shots', 'hits',
+          'createdAt', 'updatedAt'
+        ])
+        && data.floor is int && data.floor >= 1 && data.floor <= 50
+        && isNumber(data.x) && data.x >= -200 && data.x <= 200
+        && isNumber(data.y) && data.y >= -10 && data.y <= 250
+        && isNumber(data.z) && data.z >= -200 && data.z <= 200
+        && isNumber(data.yaw) && data.yaw >= -10000 && data.yaw <= 10000
+        && isNumber(data.hp) && data.hp >= 0 && data.hp <= 100
+        && data.inBuilding is bool
+        && data.missionActive is bool
+        && data.curWeaponIndex is int && data.curWeaponIndex >= 0 && data.curWeaponIndex <= 2
+        && data.grenades is int && data.grenades >= 0 && data.grenades <= 20
+        && data.smokes is int && data.smokes >= 0 && data.smokes <= 20
+        && data.ammo is list && data.ammo.size() == 3
+        && isValidAmmoEntry(data.ammo[0])
+        && isValidAmmoEntry(data.ammo[1])
+        && isValidAmmoEntry(data.ammo[2])
+        && isNumber(data.elapsedSec) && data.elapsedSec >= 0 && data.elapsedSec <= 10000000
+        && data.kills is int && data.kills >= 0 && data.kills <= 100000
+        && data.headshots is int && data.headshots >= 0 && data.headshots <= 100000
+        && data.shots is int && data.shots >= 0 && data.shots <= 1000000
+        && data.hits is int && data.hits >= 0 && data.hits <= 1000000
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidGameSettings(data) {
+      return data.keys().hasOnly([
+          'quality', 'controls', 'mouseSens', 'touchSens',
+          'btnSize', 'volume', 'autoAim', 'haptics',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'quality', 'controls', 'mouseSens', 'touchSens',
+          'btnSize', 'volume', 'autoAim', 'haptics',
+          'createdAt', 'updatedAt'
+        ])
+        && data.quality is string && data.quality in ['low', 'medium', 'high']
+        && data.controls is string && data.controls in ['auto', 'touch', 'desktop']
+        && isNumber(data.mouseSens) && data.mouseSens >= 0.1 && data.mouseSens <= 5.0
+        && isNumber(data.touchSens) && data.touchSens >= 0.1 && data.touchSens <= 5.0
+        && isNumber(data.btnSize) && data.btnSize >= 0.5 && data.btnSize <= 2.0
+        && isNumber(data.volume) && data.volume >= 0.0 && data.volume <= 1.0
+        && data.autoAim is bool
+        && data.haptics is bool
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMissionRun(data) {
+      return data.keys().hasOnly([
+          'floorReached', 'kills', 'headshots', 'shots', 'hits',
+          'accuracy', 'elapsedSec', 'squadAlive', 'outcome', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'floorReached', 'kills', 'headshots', 'shots', 'hits',
+          'accuracy', 'elapsedSec', 'squadAlive', 'outcome', 'createdAt'
+        ])
+        && data.floorReached is int && data.floorReached >= 0 && data.floorReached <= 50
+        && data.kills is int && data.kills >= 0 && data.kills <= 100000
+        && data.headshots is int && data.headshots >= 0 && data.headshots <= 100000
+        && data.shots is int && data.shots >= 0 && data.shots <= 1000000
+        && data.hits is int && data.hits >= 0 && data.hits <= 1000000
+        && data.accuracy is int && data.accuracy >= 0 && data.accuracy <= 100
+        && isNumber(data.elapsedSec) && data.elapsedSec >= 0 && data.elapsedSec <= 10000000
+        && data.squadAlive is int && data.squadAlive >= 0 && data.squadAlive <= 3
+        && data.outcome is string && data.outcome in ['victory', 'failed']
+        && isValidTimestamp(data.createdAt);
+    }
+
+    match /users/{userId} {
+      allow read, write: if false;
+
+      match /gameData/save {
+        allow get: if isOwner(userId);
+        allow list: if false;
+        allow create: if isOwner(userId) && isValidGameSave(incoming());
+        allow update: if isOwner(userId)
+          && isValidGameSave(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'floor', 'x', 'y', 'z', 'yaw', 'hp',
+            'inBuilding', 'missionActive', 'curWeaponIndex',
+            'grenades', 'smokes', 'ammo',
+            'elapsedSec', 'kills', 'headshots', 'shots', 'hits',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId);
+      }
+
+      match /gameData/settings {
+        allow get: if isOwner(userId);
+        allow list: if false;
+        allow create: if isOwner(userId) && isValidGameSettings(incoming());
+        allow update: if isOwner(userId)
+          && isValidGameSettings(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'quality', 'controls', 'mouseSens', 'touchSens',
+            'btnSize', 'volume', 'autoAim', 'haptics',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId);
+      }
+
+      match /runs/{runId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(runId) && isValidMissionRun(incoming());
+        allow update: if false;
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

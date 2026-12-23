@@ -1,0 +1,133 @@
+{
+  "entities": {
+    "GameSave": {
+      "title": "GameSave",
+      "description": "Active campaign checkpoint for 50-Floor Breach including floor, player transform, health, weapon ammo, ordnance, and live mission statistics.",
+      "type": "object",
+      "properties": {
+        "floor": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" },
+        "yaw": { "type": "number" },
+        "hp": { "type": "number", "minimum": 0, "maximum": 100 },
+        "inBuilding": { "type": "boolean" },
+        "missionActive": { "type": "boolean" },
+        "curWeaponIndex": { "type": "integer", "minimum": 0, "maximum": 2 },
+        "grenades": { "type": "integer", "minimum": 0, "maximum": 20 },
+        "smokes": { "type": "integer", "minimum": 0, "maximum": 20 },
+        "ammo": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "mag": { "type": "integer", "minimum": 0, "maximum": 200 },
+              "res": { "type": "integer", "minimum": 0, "maximum": 1000 }
+            },
+            "required": ["mag", "res"]
+          }
+        },
+        "elapsedSec": { "type": "number", "minimum": 0 },
+        "kills": { "type": "integer", "minimum": 0 },
+        "headshots": { "type": "integer", "minimum": 0 },
+        "shots": { "type": "integer", "minimum": 0 },
+        "hits": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "floor",
+        "x",
+        "y",
+        "z",
+        "yaw",
+        "hp",
+        "inBuilding",
+        "missionActive",
+        "curWeaponIndex",
+        "grenades",
+        "smokes",
+        "ammo",
+        "elapsedSec",
+        "kills",
+        "headshots",
+        "shots",
+        "hits",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GameSettings": {
+      "title": "GameSettings",
+      "description": "Per-user tactical game settings synced across devices.",
+      "type": "object",
+      "properties": {
+        "quality": { "type": "string", "enum": ["low", "medium", "high"] },
+        "controls": { "type": "string", "enum": ["auto", "touch", "desktop"] },
+        "mouseSens": { "type": "number", "minimum": 0.1, "maximum": 5.0 },
+        "touchSens": { "type": "number", "minimum": 0.1, "maximum": 5.0 },
+        "btnSize": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+        "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "autoAim": { "type": "boolean" },
+        "haptics": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "quality",
+        "controls",
+        "mouseSens",
+        "touchSens",
+        "btnSize",
+        "volume",
+        "autoAim",
+        "haptics",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MissionRun": {
+      "title": "MissionRun",
+      "description": "Completed or failed mission run record saved for player career stats.",
+      "type": "object",
+      "properties": {
+        "floorReached": { "type": "integer", "minimum": 0, "maximum": 50 },
+        "kills": { "type": "integer", "minimum": 0 },
+        "headshots": { "type": "integer", "minimum": 0 },
+        "shots": { "type": "integer", "minimum": 0 },
+        "hits": { "type": "integer", "minimum": 0 },
+        "accuracy": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "elapsedSec": { "type": "number", "minimum": 0 },
+        "squadAlive": { "type": "integer", "minimum": 0, "maximum": 3 },
+        "outcome": { "type": "string", "enum": ["victory", "failed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "floorReached",
+        "kills",
+        "headshots",
+        "shots",
+        "hits",
+        "accuracy",
+        "elapsedSec",
+        "squadAlive",
+        "outcome",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/gameData/save": {
+      "schema": { "$ref": "#/entities/GameSave" },
+      "description": "User-isolated active campaign save checkpoint."
+    },
+    "/users/{userId}/gameData/settings": {
+      "schema": { "$ref": "#/entities/GameSettings" },
+      "description": "User-isolated game configuration and control settings."
+    },
+    "/users/{userId}/runs/{runId}": {
+      "schema": { "$ref": "#/entities/MissionRun" },
+      "description": "User-isolated append-only mission run history."
+    }
+  }
+}
