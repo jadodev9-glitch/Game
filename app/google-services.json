@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "549111528592",
+    "project_id": "studio-9296561886-f7885",
+    "storage_bucket": "studio-9296561886-f7885.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:549111528592:android:76fcdc52c1978e88c7ec15",
+        "android_client_info": {
+          "package_name": "com.aistudio.tacticalbreach.kxmpzq"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCs_TOlwqcacHuwfxo3rXwashgw16DJYZ8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
