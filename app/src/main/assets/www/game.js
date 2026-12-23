@@ -10,12 +10,22 @@
     controls: 'auto',
     mouseSens: 1.0,
     touchSens: 1.2,
+    adsSens: 0.58,
     btnSize: 1.0,
     volume: 0.75,
+    fov: 70,
+    exposure: 1.22,
+    crosshairColor: '#d4af37',
+    rain: true,
+    dynLights: true,
+    sway: true,
+    showFps: false,
+    invertY: false,
     autoAim: false,
     haptics: true
   };
   let settings = loadSettings();
+  let fpsAccum = 0, fpsFrames = 0;
 
   let renderer, scene, camera, hemiLight, dirLight, innerLight;
   let radarCanvas = null, radarCtx = null;
@@ -36,6 +46,11 @@
   let lastSaveFloor = 0;
   let nearbyInteract = null;
   let autoAimLocked = false;
+  let camRoll = 0;
+  let landDip = 0;
+  let shakeAmt = 0;
+  let prevLookYaw = 0;
+  let prevLookPitch = 0;
   let currentStats = { startTime: 0, elapsedSec: 0, kills: 0, headshots: 0, shots: 0, hits: 0 };
 
   const player = {
@@ -89,7 +104,17 @@
   function syncCloudSettings() {
     try {
       if (window.AndroidCloud && window.AndroidCloud.saveSettings) {
-        window.AndroidCloud.saveSettings(JSON.stringify(settings));
+        const cloudSubset = {
+          quality: settings.quality,
+          controls: settings.controls,
+          mouseSens: settings.mouseSens,
+          touchSens: settings.touchSens,
+          btnSize: settings.btnSize,
+          volume: settings.volume,
+          autoAim: settings.autoAim,
+          haptics: settings.haptics
+        };
+        window.AndroidCloud.saveSettings(JSON.stringify(cloudSubset));
       }
     } catch (e) {}
   }
@@ -150,8 +175,10 @@
     try {
       const meta = typeof metaJson === 'string' ? JSON.parse(metaJson) : metaJson;
       const panel = $('cloud-panel');
+      const note = $('cloud-offline-note');
       const signOutBtn = $('btn-cloud-signout');
       if (panel) panel.style.display = 'flex';
+      if (note) note.style.display = 'none';
       if (signOutBtn) signOutBtn.style.display = 'flex';
       if ($('cloud-email')) $('cloud-email').textContent = meta.email || 'GOOGLE ACCOUNT';
       if ($('cloud-status')) {
@@ -159,9 +186,36 @@
         $('cloud-status').textContent = st;
         $('cloud-status').style.color = st === 'SYNCED' ? 'var(--ok)' : (st.includes('FAIL') ? 'var(--danger)' : 'var(--gold)');
       }
+      if ($('cloud-latency')) {
+        const ms = Number(meta.latencyMs || 0);
+        $('cloud-latency').textContent = ms > 0 ? `${ms} ms` : '— ms';
+        $('cloud-latency').style.color = ms > 0 && ms < 180 ? 'var(--ok)' : (ms < 500 ? 'var(--gold)' : 'var(--danger)');
+      }
       if ($('cloud-best')) $('cloud-best').textContent = meta.bestFloor === 50 ? 'ROOF' : `F${String(meta.bestFloor || 0).padStart(2, '0')}`;
       if ($('cloud-wins')) $('cloud-wins').textContent = String(meta.victories || 0);
       if ($('cloud-runs')) $('cloud-runs').textContent = String(meta.totalRuns || 0);
+      if ($('cloud-kills')) $('cloud-kills').textContent = String(meta.totalKills || 0);
+
+      const listEl = $('cloud-run-history');
+      if (listEl && Array.isArray(meta.recentRuns)) {
+        if (meta.recentRuns.length === 0) {
+          listEl.innerHTML = '<div style="font-size:10px;color:var(--muted);padding:6px 0;">No mission runs recorded yet.</div>';
+        } else {
+          listEl.innerHTML = meta.recentRuns.slice(0, 12).map((r) => {
+            const win = r.outcome === 'victory';
+            const flLbl = r.floorReached === 50 ? 'ROOF' : `FLOOR ${String(r.floorReached || 0).padStart(2, '0')}`;
+            const sec = Math.floor(r.elapsedSec || 0);
+            const tLbl = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+            return `<div class="run-item ${win ? 'win' : ''}">
+              <div class="run-item-left">
+                <div class="run-item-title">${flLbl} &bull; ${r.kills || 0} KILLS</div>
+                <div class="run-item-sub">ACC ${r.accuracy || 0}% &bull; HS ${r.headshots || 0} &bull; ${tLbl}</div>
+              </div>
+              <span class="run-item-badge">${win ? 'VICTORY' : 'KIA'}</span>
+            </div>`;
+          }).join('');
+        }
+      }
     } catch (e) {}
   }
   window.onCloudMetaUpdated = applyCloudMeta;
@@ -172,8 +226,9 @@
     } catch (e) {}
     try {
       if (settingsJson) {
-        localStorage.setItem(SET_KEY, settingsJson);
-        settings = Object.assign({}, defaultSettings, JSON.parse(settingsJson));
+        const merged = Object.assign({}, settings, JSON.parse(settingsJson));
+        localStorage.setItem(SET_KEY, JSON.stringify(merged));
+        settings = merged;
         applyQuality();
       }
     } catch (e) {}
@@ -208,6 +263,13 @@
         antialias: settings.quality !== 'low',
         powerPreference: 'high-performance'
       });
+      if (THREE.ACESFilmicToneMapping !== undefined) {
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.22;
+      }
+      if (THREE.sRGBEncoding !== undefined) {
+        renderer.outputEncoding = THREE.sRGBEncoding;
+      }
     } catch (e) {
       $('loading-screen').style.display = 'none';
       $('error-screen').style.display = 'flex';
@@ -222,9 +284,21 @@
 
     scene = new THREE.Scene();
     scene.background = new THREE.Color('#0f1622');
-    scene.fog = new THREE.FogExp2('#101927', 0.0076);
+    scene.fog = new THREE.FogExp2('#101927', 0.0074);
 
-    camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.12, 320);
+    // Real-time twilight-sunset PBR environment reflections for glass, steel, brass, armor & wet puddles
+    try {
+      if (THREE.PMREMGenerator && window.BreachTextures && window.BreachTextures.makeEnvTexture) {
+        const pmrem = new THREE.PMREMGenerator(renderer);
+        pmrem.compileEquirectangularShader();
+        const envTex = window.BreachTextures.makeEnvTexture();
+        scene.environment = pmrem.fromEquirectangular(envTex).texture;
+        envTex.dispose();
+        pmrem.dispose();
+      }
+    } catch (e) {}
+
+    camera = new THREE.PerspectiveCamera(settings.fov || 70, window.innerWidth / window.innerHeight, 0.12, 320);
     camera.rotation.order = 'YXZ';
     scene.add(camera);
 
@@ -275,11 +349,28 @@
       dirLight.castShadow = true;
       scene.fog.density = 0.0064;
     }
+    renderer.toneMappingExposure = settings.exposure || 1.22;
     renderer.setSize(window.innerWidth, window.innerHeight);
     if (camera) {
       camera.aspect = window.innerWidth / window.innerHeight;
+      camera.fov = settings.fov || 70;
       camera.updateProjectionMatrix();
     }
+    if (window.BreachWeapons && window.BreachWeapons.setCameraPrefs) {
+      window.BreachWeapons.setCameraPrefs(settings.fov || 70, settings.sway !== false, settings.dynLights !== false);
+    }
+    if (window.BreachWorld && window.BreachWorld.setEffectsEnabled) {
+      window.BreachWorld.setEffectsEnabled(settings.rain !== false, settings.dynLights !== false);
+    }
+    // Crosshair accent color
+    const chCol = settings.crosshairColor || '#d4af37';
+    const chDot = document.querySelector('.ch-dot');
+    if (chDot) chDot.style.background = chCol;
+    ['ch-t', 'ch-b', 'ch-l', 'ch-r'].forEach((id) => {
+      const el = $(id);
+      if (el) el.style.background = chCol === '#f1f5f9' ? 'rgba(241,245,249,0.95)' : chCol;
+    });
+    if ($('hud-fps-chip')) $('hud-fps-chip').style.display = settings.showFps ? 'flex' : 'none';
     document.documentElement.style.setProperty('--btn-scale', String(settings.btnSize));
     window.BreachAudio.setVolume(settings.volume);
     applyControlLayout();
@@ -656,7 +747,10 @@
     player.surface = surf.surface;
 
     if (player.pos.y <= surf.y + 0.03) {
-      if (!wasGrounded && player.vel.y < -3.5) window.BreachAudio.playLand();
+      if (!wasGrounded && player.vel.y < -3.5) {
+        window.BreachAudio.playLand();
+        landDip = Math.min(0.14, Math.abs(player.vel.y) * 0.015);
+      }
       player.pos.y = surf.y;
       player.vel.y = 0;
       player.grounded = true;
@@ -670,13 +764,15 @@
 
     const targetEye = player.crouching ? 1.08 : 1.68;
     player.eyeH += (targetEye - player.eyeH) * Math.min(1, dt * 11);
+    landDip *= Math.max(0, 1 - dt * 12);
+    shakeAmt *= Math.max(0, 1 - dt * 6.5);
 
     player.speed = Math.hypot(player.vel.x, player.vel.z);
     let bobY = 0;
     if (player.grounded && player.speed > 0.35) {
       const freq = player.sprinting ? 11.2 : (player.crouching ? 5.2 : 7.6);
       viewBobPhase += dt * freq;
-      bobY = Math.sin(viewBobPhase) * (player.sprinting ? 0.048 : 0.024) * (player.ads ? 0.28 : 1);
+      bobY = Math.sin(viewBobPhase) * (player.sprinting ? 0.05 : 0.025) * (player.ads ? 0.24 : 1);
       stepAccum += dt * player.speed;
       if (stepAccum >= (player.sprinting ? 2.25 : 1.65)) {
         stepAccum = 0;
@@ -684,14 +780,20 @@
       }
     }
 
+    // Subtle cinematic strafe roll tilt
+    const targetRoll = -moveRight * (player.ads ? 0.008 : 0.022);
+    camRoll += (targetRoll - camRoll) * Math.min(1, dt * 9);
+
     player.pitch += player.recoilPitchBuf * Math.min(1, dt * 18);
     player.yaw += player.recoilYawBuf * Math.min(1, dt * 18);
     player.recoilPitchBuf *= Math.max(0, 1 - dt * 16);
     player.recoilYawBuf *= Math.max(0, 1 - dt * 16);
     player.pitch = Math.max(-1.38, Math.min(1.38, player.pitch));
 
-    camera.position.set(player.pos.x, player.pos.y + player.eyeH + bobY, player.pos.z);
-    camera.rotation.set(player.pitch, player.yaw, 0, 'YXZ');
+    const sx = shakeAmt > 0.002 ? (Math.random() - 0.5) * shakeAmt : 0;
+    const sy = shakeAmt > 0.002 ? (Math.random() - 0.5) * shakeAmt : 0;
+    camera.position.set(player.pos.x + sx, player.pos.y + player.eyeH + bobY - landDip + sy, player.pos.z);
+    camera.rotation.set(player.pitch, player.yaw, camRoll, 'YXZ');
     innerLight.position.set(player.pos.x, player.pos.y + 2.8, player.pos.z);
 
     player.inBuilding = Math.abs(player.pos.x) <= W.HALF_W && player.pos.z <= W.HALF_D - 0.1;
@@ -722,8 +824,19 @@
     }
 
     const isRoof = player.floor === W.MAX_FLOOR;
-    hemiLight.intensity = player.inBuilding && !isRoof ? 0.88 : 0.98;
-    innerLight.intensity = player.inBuilding && !isRoof ? 0.86 : 0.25;
+    const theme = W.getFloorTheme ? W.getFloorTheme(player.floor) : null;
+    const lightBlend = Math.min(1, dt * 4.5);
+    if (theme) {
+      hemiLight.color.lerp(new THREE.Color(theme.hemiSky), lightBlend);
+      hemiLight.groundColor.lerp(new THREE.Color(theme.hemiGnd), lightBlend);
+      innerLight.color.lerp(new THREE.Color(theme.innerCol), lightBlend);
+      innerLight.intensity += (theme.innerInt - innerLight.intensity) * lightBlend;
+    } else {
+      const tInt = player.inBuilding && !isRoof ? 0.92 : 0.28;
+      innerLight.intensity += (tInt - innerLight.intensity) * lightBlend;
+    }
+    const targetHemi = player.inBuilding && !isRoof ? 0.96 : 1.08;
+    hemiLight.intensity += (targetHemi - hemiLight.intensity) * lightBlend;
   }
 
   function drawRadar() {
@@ -855,10 +968,29 @@
     $('hud-weapon-name').textContent = ws.reloading ? 'RELOADING...' : ws.def.name;
     const magEl = $('hud-ammo-mag');
     magEl.textContent = String(ws.mag);
-    magEl.classList.toggle('low', ws.mag <= Math.ceil(ws.def.magSize * 0.25));
+    const isAmmoLow = ws.mag <= Math.ceil(ws.def.magSize * 0.25);
+    magEl.classList.toggle('low', isAmmoLow);
+    const ammoBar = $('hud-ammo-bar');
+    if (ammoBar) {
+      ammoBar.style.width = `${Math.max(0, Math.min(100, Math.round((ws.mag / ws.def.magSize) * 100)))}%`;
+      ammoBar.classList.toggle('low', isAmmoLow);
+    }
     $('hud-ammo-res').textContent = String(ws.res);
     $('hud-frag').textContent = String(ws.grenades);
     $('hud-smoke').textContent = String(ws.smokes);
+    if ($('btn-frag-cnt')) $('btn-frag-cnt').textContent = String(ws.grenades);
+    if ($('btn-smoke-cnt')) $('btn-smoke-cnt').textContent = String(ws.smokes);
+
+    // Live compass bearing strip
+    const chEl = $('compass-heading');
+    if (chEl) {
+      const deg = ((-Math.round((player.yaw * 180) / Math.PI) % 360) + 360) % 360;
+      const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+      const idx = Math.round(deg / 45) % 8;
+      chEl.textContent = `${dirs[idx]} ${String(deg).padStart(3, '0')}°`;
+      if ($('compass-left')) $('compass-left').textContent = dirs[(idx + 7) % 8];
+      if ($('compass-right')) $('compass-right').textContent = dirs[(idx + 1) % 8];
+    }
 
     // Reload progress ring around crosshair
     const ring = $('reload-ring');
@@ -922,11 +1054,25 @@
     const dt = Math.min(0.05, (now - lastTime) / 1000 || 0.016);
     lastTime = now;
     elapsed += dt;
+    if (settings.showFps) {
+      fpsAccum += dt;
+      fpsFrames++;
+      if (fpsAccum >= 0.5) {
+        const fps = Math.round(fpsFrames / fpsAccum);
+        const fpsEl = $('hud-fps');
+        if (fpsEl) {
+          fpsEl.textContent = `${fps} FPS`;
+          fpsEl.style.color = fps >= 50 ? 'var(--ok)' : (fps >= 30 ? 'var(--gold)' : 'var(--danger)');
+        }
+        fpsAccum = 0;
+        fpsFrames = 0;
+      }
+    }
 
     if (state === 'menu') {
-      const ang = Math.sin(elapsed * 0.14) * 0.38;
-      camera.position.set(Math.sin(ang) * 34 + 6, 8 + Math.sin(elapsed * 0.22) * 3.5, 49 + Math.cos(ang) * 6);
-      camera.lookAt(-2, 18, 12);
+      const ang = Math.sin(elapsed * 0.13) * 0.48;
+      camera.position.set(Math.sin(ang) * 32 + 5, 7 + Math.sin(elapsed * 0.2) * 4.5, 48 + Math.cos(ang) * 7);
+      camera.lookAt(0, 22, 10);
       window.BreachWorld.update(dt, elapsed, camera.position.y);
       renderer.render(scene, camera);
       return;
@@ -937,6 +1083,11 @@
       bloom = Math.max(0, bloom - dt * 3.8);
       applySmartAutoAim(dt);
       updatePlayer(dt);
+
+      const lookDeltaX = player.yaw - prevLookYaw;
+      const lookDeltaY = player.pitch - prevLookPitch;
+      prevLookYaw = player.yaw;
+      prevLookPitch = player.pitch;
 
       if (firingMouse || firingTouch) {
         const res = window.BreachWeapons.tryFire(player, (hit, killed, head) => {
@@ -956,6 +1107,7 @@
         if (res) {
           currentStats.shots++;
           bloom = Math.min(1.0, bloom + 0.32);
+          shakeAmt = Math.min(0.14, shakeAmt + 0.018);
           player.recoilPitchBuf += res.recoilPitch;
           player.recoilYawBuf += res.recoilYaw;
           if (!window.BreachWeapons.getState().def.auto) { firingMouse = false; firingTouch = false; }
@@ -965,11 +1117,12 @@
       window.BreachWeapons.update(dt, player, (pos, radius, maxDmg) => {
         const kills = window.BreachAI.applyExplosionDamage(pos, radius, maxDmg, player, onPlayerDamaged);
         currentStats.kills += kills;
+        shakeAmt = Math.min(0.32, shakeAmt + 0.24);
         haptic(75);
         if (kills > 0) showKillToast(`${kills}x EXPLOSION KILL`);
         $('fx-flash').style.opacity = '0.72';
         setTimeout(() => ($('fx-flash').style.opacity = '0'), 90);
-      });
+      }, lookDeltaX, lookDeltaY);
       window.BreachAI.update(dt, player, camera.position, onPlayerDamaged);
       window.BreachWorld.update(dt, elapsed, camera.position.y);
 
@@ -1009,11 +1162,22 @@
       settings.controls = $('set-controls').value;
       settings.mouseSens = parseFloat($('set-msens').value);
       settings.touchSens = parseFloat($('set-tsens').value);
+      settings.adsSens = parseFloat($('set-adssens').value);
       settings.btnSize = parseFloat($('set-btnsize').value);
       settings.volume = parseFloat($('set-vol').value);
+      settings.fov = parseInt($('set-fov').value, 10);
+      settings.exposure = parseFloat($('set-exposure').value);
+      settings.crosshairColor = $('set-crosshair').value;
       saveSettings();
       applyQuality();
       $('menu-settings').classList.remove('show');
+    };
+
+    const syncToggleUi = (id, on) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = on ? 'ON' : 'OFF';
+      el.classList.toggle('on', !!on);
     };
 
     const openSettings = () => {
@@ -1023,14 +1187,24 @@
       $('val-msens').textContent = settings.mouseSens.toFixed(1);
       $('set-tsens').value = String(settings.touchSens);
       $('val-tsens').textContent = settings.touchSens.toFixed(1);
+      $('set-adssens').value = String(settings.adsSens);
+      $('val-adssens').textContent = settings.adsSens.toFixed(2);
       $('set-btnsize').value = String(settings.btnSize);
       $('val-btnsize').textContent = settings.btnSize.toFixed(2);
       $('set-vol').value = String(settings.volume);
       $('val-vol').textContent = `${Math.round(settings.volume * 100)}%`;
-      $('set-autoaim').textContent = settings.autoAim ? 'ON' : 'OFF';
-      $('set-autoaim').classList.toggle('on', settings.autoAim);
-      $('set-haptics').textContent = settings.haptics ? 'ON' : 'OFF';
-      $('set-haptics').classList.toggle('on', settings.haptics);
+      $('set-fov').value = String(settings.fov || 70);
+      $('val-fov').textContent = `${settings.fov || 70}°`;
+      $('set-exposure').value = String(settings.exposure || 1.22);
+      $('val-exposure').textContent = (settings.exposure || 1.22).toFixed(2);
+      $('set-crosshair').value = settings.crosshairColor || '#d4af37';
+      syncToggleUi('set-rain', settings.rain !== false);
+      syncToggleUi('set-dynlights', settings.dynLights !== false);
+      syncToggleUi('set-sway', settings.sway !== false);
+      syncToggleUi('set-fps', !!settings.showFps);
+      syncToggleUi('set-inverty', !!settings.invertY);
+      syncToggleUi('set-autoaim', !!settings.autoAim);
+      syncToggleUi('set-haptics', !!settings.haptics);
       $('menu-settings').classList.add('show');
     };
 
@@ -1085,13 +1259,15 @@
     });
     window.addEventListener('mousemove', (e) => {
       if (state !== 'playing') return;
-      const sens = 0.0022 * settings.mouseSens * (player.ads ? 0.58 : 1.0);
+      const ySign = settings.invertY ? -1 : 1;
+      const adsMul = settings.adsSens || 0.58;
+      const sens = 0.0022 * settings.mouseSens * (player.ads ? adsMul : 1.0);
       if (pointerLocked) {
         player.yaw -= e.movementX * sens;
-        player.pitch = Math.max(-1.38, Math.min(1.38, player.pitch - e.movementY * sens));
+        player.pitch = Math.max(-1.38, Math.min(1.38, player.pitch - e.movementY * sens * ySign));
       } else if (draggingLook) {
         player.yaw -= (e.clientX - lastMouseX) * sens * 1.4;
-        player.pitch = Math.max(-1.38, Math.min(1.38, player.pitch - (e.clientY - lastMouseY) * sens * 1.4));
+        player.pitch = Math.max(-1.38, Math.min(1.38, player.pitch - (e.clientY - lastMouseY) * sens * 1.4 * ySign));
         lastMouseX = e.clientX; lastMouseY = e.clientY;
       }
     });
@@ -1134,9 +1310,11 @@
     });
     lookZone.addEventListener('pointermove', (e) => {
       if (e.pointerId !== lookPointerId || state !== 'playing') return;
-      const sens = 0.0046 * settings.touchSens * (player.ads ? 0.58 : 1.0);
+      const ySign = settings.invertY ? -1 : 1;
+      const adsMul = settings.adsSens || 0.58;
+      const sens = 0.0046 * settings.touchSens * (player.ads ? adsMul : 1.0);
       player.yaw -= (e.clientX - lookLast.x) * sens;
-      player.pitch = Math.max(-1.38, Math.min(1.38, player.pitch - (e.clientY - lookLast.y) * sens));
+      player.pitch = Math.max(-1.38, Math.min(1.38, player.pitch - (e.clientY - lookLast.y) * sens * ySign));
       lookLast = { x: e.clientX, y: e.clientY };
     });
     const endLook = (e) => { if (e.pointerId === lookPointerId) lookPointerId = null; };
@@ -1182,26 +1360,62 @@
     $('btn-victory-replay').addEventListener('click', startNewMission);
     $('btn-victory-menu').addEventListener('click', showMainMenu);
 
+    document.querySelectorAll('.set-tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-tab');
+        document.querySelectorAll('.set-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.set-tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
+      });
+    });
+
     $('btn-settings-open').addEventListener('click', openSettings);
     $('btn-pause-settings').addEventListener('click', openSettings);
     $('btn-settings-close').addEventListener('click', closeSettings);
     $('set-msens').addEventListener('input', (e) => ($('val-msens').textContent = parseFloat(e.target.value).toFixed(1)));
     $('set-tsens').addEventListener('input', (e) => ($('val-tsens').textContent = parseFloat(e.target.value).toFixed(1)));
+    $('set-adssens').addEventListener('input', (e) => ($('val-adssens').textContent = parseFloat(e.target.value).toFixed(2)));
     $('set-btnsize').addEventListener('input', (e) => ($('val-btnsize').textContent = parseFloat(e.target.value).toFixed(2)));
-    $('set-vol').addEventListener('input', (e) => ($('val-vol').textContent = `${Math.round(parseFloat(e.target.value) * 100)}%`));
-    $('set-autoaim').addEventListener('click', () => {
-      settings.autoAim = !settings.autoAim;
-      $('set-autoaim').textContent = settings.autoAim ? 'ON' : 'OFF';
-      $('set-autoaim').classList.toggle('on', settings.autoAim);
-      saveSettings();
-      applyControlLayout();
+    $('set-vol').addEventListener('input', (e) => {
+      const v = parseFloat(e.target.value);
+      $('val-vol').textContent = `${Math.round(v * 100)}%`;
+      window.BreachAudio.setVolume(v);
     });
-    $('set-haptics').addEventListener('click', () => {
-      settings.haptics = !settings.haptics;
-      $('set-haptics').textContent = settings.haptics ? 'ON' : 'OFF';
-      $('set-haptics').classList.toggle('on', settings.haptics);
-      saveSettings();
+    $('set-fov').addEventListener('input', (e) => {
+      const f = parseInt(e.target.value, 10);
+      $('val-fov').textContent = `${f}°`;
+      if (camera) { camera.fov = f; camera.updateProjectionMatrix(); }
     });
+    $('set-exposure').addEventListener('input', (e) => {
+      const ex = parseFloat(e.target.value);
+      $('val-exposure').textContent = ex.toFixed(2);
+      if (renderer) renderer.toneMappingExposure = ex;
+    });
+
+    const bindToggle = (id, key, after) => {
+      $(id).addEventListener('click', () => {
+        settings[key] = !settings[key];
+        $(id).textContent = settings[key] ? 'ON' : 'OFF';
+        $(id).classList.toggle('on', !!settings[key]);
+        saveSettings();
+        if (after) after();
+      });
+    };
+    bindToggle('set-rain', 'rain', applyQuality);
+    bindToggle('set-dynlights', 'dynLights', applyQuality);
+    bindToggle('set-sway', 'sway', applyQuality);
+    bindToggle('set-fps', 'showFps', applyQuality);
+    bindToggle('set-inverty', 'invertY');
+    bindToggle('set-autoaim', 'autoAim', applyControlLayout);
+    bindToggle('set-haptics', 'haptics');
+
+    const refreshBtn = $('btn-cloud-refresh');
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', () => {
+        try {
+          if (window.AndroidCloud && window.AndroidCloud.refreshCloud) window.AndroidCloud.refreshCloud();
+        } catch (e) {}
+      });
+    }
     $('btn-reset-save').addEventListener('click', () => {
       clearSave();
       showBanner('SAVED PROGRESS CLEARED', 2.0);

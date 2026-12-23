@@ -64,9 +64,16 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private const val APP_HOST = "appassets.androidplatform.net"
 private const val START_URL = "https://$APP_HOST/index.html"
@@ -215,6 +222,7 @@ private fun BreachAppRoot(
                 scope = scope,
                 onSignOut = {
                     scope.launch {
+                        repository.resetSessionHints()
                         WebStorage.getInstance().deleteAllData()
                         signOutUser(context)
                     }
@@ -235,22 +243,45 @@ private fun AuthenticatedGameHost(
     onWebViewAttached: (WebView) -> Unit,
     onWebViewDetached: (WebView) -> Unit
 ) {
-    val context = LocalContext.current
     var bootstrap by remember { mutableStateOf<CloudBootstrapData?>(null) }
     var loadingCloud by remember { mutableStateOf(true) }
+    val webViewHolder = remember { mutableStateOf<WebView?>(null) }
+    val bridgeRef = remember { mutableStateOf<((CloudBootstrapData) -> Unit)?>(null) }
 
     LaunchedEffect(Unit) {
-        val loaded = repository.loadBootstrapData()
-        bootstrap = loaded.getOrElse {
-            CloudBootstrapData(
+        repository.resetSessionHints()
+        // Phase 1: Instant cache-first parallel boot (usually < 25ms).
+        val cached = repository.loadCachedBootstrap()
+        if (cached != null) {
+            bootstrap = cached
+            loadingCloud = false
+            // Refresh live from Firestore in background without blocking gameplay launch.
+            scope.launch(Dispatchers.IO) {
+                repository.loadBootstrapData().onSuccess { fresh ->
+                    bridgeRef.value?.invoke(fresh)
+                }
+            }
+        } else {
+            // Cold first launch with empty cache: bounded parallel fetch so startup never hangs.
+            val loaded = withTimeoutOrNull(2800L) {
+                repository.loadBootstrapData().getOrNull()
+            }
+            bootstrap = loaded ?: CloudBootstrapData(
                 saveJson = null,
                 settingsJson = null,
                 totalRuns = 0,
                 bestFloor = 0,
                 victories = 0
             )
+            loadingCloud = false
+            if (loaded == null) {
+                scope.launch(Dispatchers.IO) {
+                    repository.loadBootstrapData().onSuccess { fresh ->
+                        bridgeRef.value?.invoke(fresh)
+                    }
+                }
+            }
         }
-        loadingCloud = false
     }
 
     if (loadingCloud) {
@@ -282,10 +313,10 @@ private fun AuthenticatedGameHost(
     }
 
     val initialData = bootstrap ?: CloudBootstrapData(null, null, 0, 0, 0)
-    val webViewHolder = remember { mutableStateOf<WebView?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            bridgeRef.value = null
             webViewHolder.value?.let { wv ->
                 onWebViewDetached(wv)
                 wv.removeJavascriptInterface("AndroidCloud")
@@ -299,17 +330,18 @@ private fun AuthenticatedGameHost(
     AndroidView(
         modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
-            createGameWebView(
+            val (wv, applyFresh) = createGameWebView(
                 activityContext = ctx,
                 initialData = initialData,
                 userEmail = userEmail,
                 repository = repository,
                 scope = scope,
                 onSignOut = onSignOut
-            ).also { wv ->
-                webViewHolder.value = wv
-                onWebViewAttached(wv)
-            }
+            )
+            bridgeRef.value = applyFresh
+            webViewHolder.value = wv
+            onWebViewAttached(wv)
+            wv
         }
     )
 }
@@ -322,22 +354,32 @@ private fun createGameWebView(
     repository: GameCloudRepository,
     scope: CoroutineScope,
     onSignOut: () -> Unit
-): WebView {
-    var totalRuns = initialData.totalRuns
-    var bestFloor = initialData.bestFloor
-    var victories = initialData.victories
+): Pair<WebView, (CloudBootstrapData) -> Unit> {
+    val totalRuns = AtomicInteger(initialData.totalRuns)
+    val bestFloor = AtomicInteger(initialData.bestFloor)
+    val victories = AtomicInteger(initialData.victories)
+    val totalKills = AtomicInteger(initialData.totalKills)
+    val lastLatencyMs = AtomicLong(initialData.latencyMs)
+    val recentRunsJson = AtomicReference(initialData.recentRunsJson)
+    val pendingSaveJob = AtomicReference<Job?>(null)
+    val pendingSettingsJob = AtomicReference<Job?>(null)
+    val latestStatus = AtomicReference(if (initialData.fromCache) "CACHED" else "SYNCED")
 
     fun buildMetaJson(syncStatus: String): String = JSONObject().apply {
         put("email", userEmail)
-        put("totalRuns", totalRuns)
-        put("bestFloor", bestFloor)
-        put("victories", victories)
+        put("totalRuns", totalRuns.get())
+        put("bestFloor", bestFloor.get())
+        put("victories", victories.get())
+        put("totalKills", totalKills.get())
+        put("latencyMs", lastLatencyMs.get())
+        put("recentRuns", runCatching { JSONArray(recentRunsJson.get()) }.getOrDefault(JSONArray()))
         put("status", syncStatus)
     }.toString()
 
     val wv = WebView(activityContext)
 
     fun pushStatusToJs(status: String) {
+        latestStatus.set(status)
         val metaQuoted = JSONObject.quote(buildMetaJson(status))
         wv.post {
             wv.evaluateJavascript(
@@ -347,49 +389,51 @@ private fun createGameWebView(
         }
     }
 
+    fun applyFreshBootstrap(fresh: CloudBootstrapData) {
+        totalRuns.set(fresh.totalRuns)
+        bestFloor.set(fresh.bestFloor)
+        victories.set(fresh.victories)
+        totalKills.set(fresh.totalKills)
+        lastLatencyMs.set(fresh.latencyMs)
+        recentRunsJson.set(fresh.recentRunsJson)
+        latestStatus.set("SYNCED")
+        val saveArg = if (fresh.saveJson != null) JSONObject.quote(fresh.saveJson) else "null"
+        val setArg = if (fresh.settingsJson != null) JSONObject.quote(fresh.settingsJson) else "null"
+        val metaArg = JSONObject.quote(buildMetaJson("SYNCED"))
+        wv.post {
+            wv.evaluateJavascript(
+                "window.onCloudDataLoaded && window.onCloudDataLoaded($saveArg, $setArg, $metaArg);",
+                null
+            )
+        }
+    }
+
     val cloudBridge = object {
         @JavascriptInterface
         fun saveProgress(json: String) {
-            scope.launch(Dispatchers.IO) {
-                val parsed = runCatching { GameSave.fromGameJson(json) }.getOrNull() ?: return@launch
-                pushStatusToJs("SYNCING...")
-                repository.saveProgress(parsed)
-                    .onSuccess { pushStatusToJs("SYNCED") }
-                    .onFailure { pushStatusToJs("SYNC FAILED") }
-            }
+            val parsed = runCatching { GameSave.fromGameJson(json) }.getOrNull() ?: return
+            pendingSaveJob.getAndSet(
+                scope.launch(Dispatchers.IO) {
+                    delay(180L)
+                    pushStatusToJs("SYNCING...")
+                    repository.saveProgress(parsed)
+                        .onSuccess { ms ->
+                            lastLatencyMs.set(ms)
+                            pushStatusToJs("SYNCED")
+                        }
+                        .onFailure { pushStatusToJs("SYNC FAILED") }
+                }
+            )?.cancel()
         }
 
         @JavascriptInterface
         fun clearProgress() {
+            pendingSaveJob.getAndSet(null)?.cancel()
             scope.launch(Dispatchers.IO) {
                 pushStatusToJs("SYNCING...")
                 repository.clearProgress()
-                    .onSuccess { pushStatusToJs("SYNCED") }
-                    .onFailure { pushStatusToJs("SYNC FAILED") }
-            }
-        }
-
-        @JavascriptInterface
-        fun saveSettings(json: String) {
-            scope.launch(Dispatchers.IO) {
-                val parsed = runCatching { GameSettings.fromGameJson(json) }.getOrNull() ?: return@launch
-                pushStatusToJs("SYNCING...")
-                repository.saveSettings(parsed)
-                    .onSuccess { pushStatusToJs("SYNCED") }
-                    .onFailure { pushStatusToJs("SYNC FAILED") }
-            }
-        }
-
-        @JavascriptInterface
-        fun logRun(json: String) {
-            scope.launch(Dispatchers.IO) {
-                val parsed = runCatching { MissionRun.fromGameJson(json) }.getOrNull() ?: return@launch
-                pushStatusToJs("SYNCING...")
-                repository.logMissionRun(parsed)
-                    .onSuccess {
-                        totalRuns += 1
-                        if (parsed.floorReached > bestFloor) bestFloor = parsed.floorReached
-                        if (parsed.outcome == "victory") victories += 1
+                    .onSuccess { ms ->
+                        lastLatencyMs.set(ms)
                         pushStatusToJs("SYNCED")
                     }
                     .onFailure { pushStatusToJs("SYNC FAILED") }
@@ -397,7 +441,58 @@ private fun createGameWebView(
         }
 
         @JavascriptInterface
-        fun getCloudMeta(): String = buildMetaJson("SYNCED")
+        fun saveSettings(json: String) {
+            val parsed = runCatching { GameSettings.fromGameJson(json) }.getOrNull() ?: return
+            pendingSettingsJob.getAndSet(
+                scope.launch(Dispatchers.IO) {
+                    delay(240L)
+                    pushStatusToJs("SYNCING...")
+                    repository.saveSettings(parsed)
+                        .onSuccess { ms ->
+                            lastLatencyMs.set(ms)
+                            pushStatusToJs("SYNCED")
+                        }
+                        .onFailure { pushStatusToJs("SYNC FAILED") }
+                }
+            )?.cancel()
+        }
+
+        @JavascriptInterface
+        fun logRun(json: String) {
+            val parsed = runCatching { MissionRun.fromGameJson(json) }.getOrNull() ?: return
+            scope.launch(Dispatchers.IO) {
+                pushStatusToJs("SYNCING...")
+                repository.logMissionRun(parsed)
+                    .onSuccess { (id, ms) ->
+                        lastLatencyMs.set(ms)
+                        totalRuns.incrementAndGet()
+                        bestFloor.updateAndGet { cur -> maxOf(cur, parsed.floorReached) }
+                        if (parsed.outcome == "victory") victories.incrementAndGet()
+                        totalKills.addAndGet(parsed.kills)
+                        val updatedArr = JSONArray().apply {
+                            put(parsed.copy(id = id).toSummaryJson())
+                            val prev = runCatching { JSONArray(recentRunsJson.get()) }.getOrDefault(JSONArray())
+                            for (i in 0 until minOf(prev.length(), 11)) put(prev.get(i))
+                        }
+                        recentRunsJson.set(updatedArr.toString())
+                        pushStatusToJs("SYNCED")
+                    }
+                    .onFailure { pushStatusToJs("SYNC FAILED") }
+            }
+        }
+
+        @JavascriptInterface
+        fun getCloudMeta(): String = buildMetaJson(latestStatus.get())
+
+        @JavascriptInterface
+        fun refreshCloud() {
+            scope.launch(Dispatchers.IO) {
+                pushStatusToJs("SYNCING...")
+                repository.loadBootstrapData()
+                    .onSuccess { applyFreshBootstrap(it) }
+                    .onFailure { pushStatusToJs("SYNC FAILED") }
+            }
+        }
 
         @JavascriptInterface
         fun requestSignOut() {
@@ -454,7 +549,7 @@ private fun createGameWebView(
                 super.onPageFinished(view, url)
                 val saveArg = if (initialData.saveJson != null) JSONObject.quote(initialData.saveJson) else "null"
                 val setArg = if (initialData.settingsJson != null) JSONObject.quote(initialData.settingsJson) else "null"
-                val metaArg = JSONObject.quote(buildMetaJson("SYNCED"))
+                val metaArg = JSONObject.quote(buildMetaJson(latestStatus.get()))
                 view?.evaluateJavascript(
                     "window.onCloudDataLoaded && window.onCloudDataLoaded($saveArg, $setArg, $metaArg);",
                     null
@@ -472,7 +567,7 @@ private fun createGameWebView(
         loadUrl(START_URL)
     }
 
-    return wv
+    return wv to ::applyFreshBootstrap
 }
 
 private fun mimeTypeFor(path: String): String = when {
